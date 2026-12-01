@@ -1,3 +1,5 @@
+// Empty version: example server addresses and names.
+// Replace the documentation-only IP addresses with your local endpoints.
 #include <FS.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
@@ -6,26 +8,26 @@
 #include <WiFiManager.h>
 #include <ArduinoJson.h>
 
-static const char PROM_URL[] = "http://192.168.1.24:9099/api/v1/query";
+static const char PROM_URL[] = "http://192.0.2.24:9099/api/v1/query";
 static const unsigned long REFRESH_MS = 60000;
 static const unsigned long RETRY_MS = 10000;
 static uint16_t calibration[] = {394, 3564, 236, 3602, 7};
 
-// Full-match chip regex; the display uses the hottest matching CPU sensor.
+// CPU temperature uses the hottest matching sensor.
 struct Host { const char *name, *shortName, *instance, *chipPattern, *sensor; };
 static const Host hosts[] = {
-  {"Guzdek Server", "Guzdek",  "192.168.1.24:9100", "pci0000:00_0000:00:18_3", "temp1"},
-  {"Guzdek AI",     "AI",      "192.168.1.34:9100", "pci0000:00_0000:00:18_3", "temp1"},
-  {"Gudzek Storage","Storage", "192.168.1.16:9100", "platform_coretemp_[01]",  "temp1"}
+  {"Media Server", "Media",  "192.0.2.24:9100", "pci0000:00_0000:00:18_3", "temp1"},
+  {"AI Server",     "AI",      "192.0.2.34:9100", "pci0000:00_0000:00:18_3", "temp1"},
+  {"Storage Server","Storage", "192.0.2.16:9100", "platform_coretemp_[01]",  "temp1"}
 };
-static const unsigned HOSTS = sizeof(hosts) / sizeof(hosts[0]);
-
+constexpr unsigned HOSTS = sizeof(hosts) / sizeof(hosts[0]);
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-
+enum State { UNKNOWN, ONLINE, UNREACHABLE };
+State hostState(unsigned h);
 enum Field { F_UP, F_TEMP, FIELD_CPU_LOAD, F_RAM, F_FIELDS };
 static const char *const keys[] = {"up", "temp", "cpu", "ram"};
 struct Snapshot {
@@ -38,41 +40,36 @@ struct Snapshot {
     char *end;
     float value = strtof(raw, &end);
     if (end == raw || *end || !isfinite(value)) return;
-    for (unsigned h = 0; h < HOSTS; ++h)
+    for (unsigned h = 0; h < HOSTS; ++h) {
+      if (strcmp(host, hosts[h].instance)) continue;
       for (unsigned f = 0; f < F_FIELDS; ++f)
-        if (!strcmp(host, hosts[h].instance) && !strcmp(key, keys[f]))
-          values[h][f] = value;
+        if (!strcmp(key, keys[f])) { values[h][f] = value; return; }
+    }
   }
 };
 
-inline String tagged(const String &expr, const char *key) {
-  return String("label_replace((") + expr + "),\"field\",\"" + key + "\",\"\",\".*\")";
+void appendMetric(String &query, const String &expr, const char *key) {
+  if (query.length()) query += " or ";
+  query += String("label_replace((") + expr + "),\"field\",\"" + key + "\",\"\",\".*\")";
 }
 
-// Scope each selector to one configured instance. Aggregate before adding
-// the field label so the response has at most four short rows per host.
-inline String buildQuery() {
+// Batch all host metrics into one Prometheus request.
+String buildQuery() {
   String query;
   query.reserve(4200);
   for (const Host &h : hosts) {
     String instance = String("job=\"node\",instance=\"") + h.instance + "\"";
     String sel = String("{") + instance + "}";
-    String temp = String("node_hwmon_temp_celsius{") + instance + ",sensor=\"" + h.sensor + "\"";
-    temp += String(",chip=~\"") + h.chipPattern + "\"";
-    temp += "}";
-    if (query.length()) query += " or ";
-    query += tagged(String("max by(instance)(up") + sel + ")", "up");
-    query += " or ";
-    query += tagged(String("max by(instance)(") + temp + ")", "temp");
-    query += " or ";
-    query += tagged(String("100*(1-avg by(instance)(rate(node_cpu_seconds_total{") + instance + ",mode=\"idle\"}[2m])))", "cpu");
-    query += " or ";
-    query += tagged(String("100*(1-max by(instance)(node_memory_MemAvailable_bytes") + sel +
+    String temp = String("node_hwmon_temp_celsius{") + instance + ",sensor=\"" + h.sensor +
+                  "\",chip=~\"" + h.chipPattern + "\"}";
+    appendMetric(query, String("max by(instance)(up") + sel + ")", "up");
+    appendMetric(query, String("max by(instance)(") + temp + ")", "temp");
+    appendMetric(query, String("100*(1-avg by(instance)(rate(node_cpu_seconds_total{") + instance + ",mode=\"idle\"}[2m])))", "cpu");
+    appendMetric(query, String("100*(1-max by(instance)(node_memory_MemAvailable_bytes") + sel +
                     ")/max by(instance)(node_memory_MemTotal_bytes" + sel + "))", "ram");
   }
   return query;
 }
-
 
 #ifndef TOUCH_CS
 #error "Select your wired TFT_eSPI setup, including TOUCH_CS, before compiling."
@@ -92,7 +89,7 @@ unsigned long pageSince, releasedAt, graphTick;
 bool touchSeen = false, graphStarted = false;
 int8_t history[HOSTS][30];
 unsigned graphPos = 0;
-const char AI_URL[] = "http://192.168.1.34:9835/summary";
+const char AI_URL[] = "http://192.0.2.34:9835/summary";
 String model, webState, gpuText, vramText, tokenText, coverage;
 bool aiFresh = false;
 unsigned long lastAttempt, lastGood, nextDelay = 0, footerTick;
@@ -109,11 +106,15 @@ String formEncode(const String &input) {
   return out;
 }
 
+void configureHttp(HTTPClient &http, uint16_t timeout) {
+  http.useHTTP10(true); // Unchunked JSON stream
+  http.setTimeout(timeout);
+}
+
 bool fetchSnapshot() {
   WiFiClient client;
   HTTPClient http;
-  http.useHTTP10(true); // Stream an unchunked response straight into ArduinoJson.
-  http.setTimeout(1800);
+  configureHttp(http, 1800);
   if (!http.begin(client, PROM_URL)) { statusText = "Invalid Prometheus URL"; return false; }
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
   int code = http.POST(queryBody);
@@ -123,21 +124,14 @@ bool fetchSnapshot() {
     DeserializationError err = deserializeJson(doc, http.getStream());
     JsonArray rows = doc["data"]["result"].as<JsonArray>();
     ok = !err && !rows.isNull() && doc["status"] == "success" && doc["data"]["resultType"] == "vector";
+    statusText = "Invalid Prometheus reply";
     if (ok) {
       displayed.clear();
       for (JsonObject r : rows)
         displayed.accept(r["metric"]["instance"], r["metric"]["field"], r["value"][1]);
       statusText = rows.size() ? "Updated" : "No matching instances";
-      Serial.printf("Prometheus returned %u rows\n", unsigned(rows.size()));
-    } else {
-      statusText = "Invalid Prometheus reply";
-      Serial.printf("JSON: %s\n", err.c_str());
     }
-  } else {
-    statusText = String("Prometheus HTTP ") + code;
-    if (code < 0) Serial.println(http.errorToString(code));
-    else Serial.println(http.getString().substring(0, 240));
-  }
+  } else statusText = String("Prometheus HTTP ") + code;
   http.end();
   return ok;
 }
@@ -149,7 +143,7 @@ void label(const String &s, int x, int y, uint16_t color, int font) {
 
 String reading(unsigned h, unsigned f) {
   float v = displayed.values[h][f];
-  if (!sampled || displayed.values[h][F_UP] == 0 || !isfinite(v)) return "--";
+  if (!isfinite(v)) return "--"; // Called only for online hosts.
   return String(v, f == F_TEMP ? 1 : 0) + (f == F_TEMP ? " C" : "%");
 }
 
@@ -157,8 +151,7 @@ void getAi() {
   aiFresh = false;
   WiFiClient client;
   HTTPClient http;
-  http.useHTTP10(true);
-  http.setTimeout(1600);
+  configureHttp(http, 1600);
   if (!http.begin(client, AI_URL)) return;
   if (http.GET() == 200) {
     DynamicJsonDocument doc(2048);
@@ -184,26 +177,23 @@ void rememberCpu() {
   if (!steps) return;
   graphTick = graphStarted ? graphTick + steps * REFRESH_MS : now;
   graphStarted = true;
-  if (steps > 30) steps = 30;
-  while (steps--) {
+  for (steps = min(steps, 30UL); steps; --steps) {
     graphPos = (graphPos + 1) % 30;
-    for (unsigned h=0; h<HOSTS; ++h) history[h][graphPos] = -1;
+    for (auto &row : history) row[graphPos] = -1;
   }
   for (unsigned h=0; h<HOSTS; ++h) {
     float cpu = displayed.values[h][FIELD_CPU_LOAD];
-    if (hadWifi && fresh && displayed.values[h][F_UP] == 1 && isfinite(cpu))
+    if (fresh && displayed.values[h][F_UP] == 1 && isfinite(cpu))
       history[h][graphPos] = roundf(constrain(cpu, 0.0f, 100.0f));
   }
 }
 
-String hostState(unsigned h) {
-  if (!hadWifi || !fresh || !sampled) return "UNKNOWN";
+const char *const stateNames[] = {"UNKNOWN", "ONLINE", "UNREACHABLE"};
+const uint16_t stateColors[] = {TFT_LIGHTGREY, TFT_GREEN, TFT_ORANGE};
+State hostState(unsigned h) {
+  if (!fresh) return UNKNOWN;
   float up = displayed.values[h][F_UP];
-  return up == 1 ? "ONLINE" : up == 0 ? "UNREACHABLE" : "UNKNOWN";
-}
-
-uint16_t stateColor(const String &state) {
-  return state == "ONLINE" ? TFT_GREEN : state == "UNREACHABLE" ? TFT_ORANGE : TFT_LIGHTGREY;
+  return up == 1 ? ONLINE : up == 0 ? UNREACHABLE : UNKNOWN;
 }
 
 void nav() {
@@ -227,6 +217,12 @@ void graph(unsigned h) {
   }
 }
 
+void footer() {
+  String note = statusText;
+  if (sampled) note += String("  ") + ((millis()-lastGood)/1000) + "s ago";
+  label(note,10,180,fresh ? TFT_LIGHTGREY : TFT_YELLOW,2);
+}
+
 void drawPage() {
   tft.fillScreen(TFT_BLACK);
   bool aiPage = page == int(PAGE_COUNT-1);
@@ -236,11 +232,11 @@ void drawPage() {
   if (page == 0) {
     for (unsigned h=0; h<HOSTS; ++h) {
       int y = 48 + 45*h;
-      String state = hostState(h);
-      tft.fillCircle(16,y+12,5,stateColor(state));
+      State state = hostState(h);
+      tft.fillCircle(16,y+12,5,stateColors[state]);
       label(hosts[h].shortName,30,y,TFT_WHITE,4);
-      label(state,155,y+4,stateColor(state),2);
-      if (state == "ONLINE") label(reading(h,F_TEMP),245,y+4,TFT_CYAN,2);
+      label(stateNames[state],155,y+4,stateColors[state],2);
+      if (state == ONLINE) label(reading(h,F_TEMP),245,y+4,TFT_CYAN,2);
     }
   } else if (aiPage) {
     label("Ollama loaded",10,42,TFT_LIGHTGREY,2);
@@ -254,26 +250,27 @@ void drawPage() {
     label(aiFresh ? coverage : "AI collector unavailable",10,180,TFT_LIGHTGREY,2);
   } else {
     unsigned h=page-1;
-    String state = hostState(h);
-    label(state,12,40,stateColor(state),2);
+    State state = hostState(h);
+    label(stateNames[state],12,40,stateColors[state],2);
     const char *names[]={"Temp","CPU","RAM"};
     for (unsigned i=0; i<3; ++i) {
       int x=12+i*103;
       label(names[i],x,59,TFT_LIGHTGREY,2);
-      label(state=="ONLINE" ? reading(h,i+1) : "--",x,77,TFT_CYAN,2);
+      label(state == ONLINE ? reading(h,i+1) : "--",x,77,TFT_CYAN,2);
     }
     graph(h);
   }
-  if (!aiPage) {
-    String note = statusText;
-    if (sampled) note += String("  ") + ((millis()-lastGood)/1000) + "s ago";
-    label(note,10,180,fresh ? TFT_LIGHTGREY : TFT_YELLOW,2);
-  }
+  if (!aiPage) footer();
   nav();
 }
 
+void changePage(int delta) {
+  page = (page + int(PAGE_COUNT) + delta) % int(PAGE_COUNT);
+  pageSince = millis();
+  drawPage();
+}
+
 void setup() {
-  Serial.begin(115200);
   displayed.clear();
   memset(history,-1,sizeof(history));
   tft.init();
@@ -306,11 +303,9 @@ void loop() {
   bool down = tft.getTouch(&x,&y);
   if (down && !pressed && (!touchSeen || millis()-releasedAt >= 90)) {
     touchSeen = true;
-    if (x < tft.width()/4) page = (page+PAGE_COUNT-1)%PAGE_COUNT;
-    else if (x >= 3*tft.width()/4) page = (page+1)%PAGE_COUNT;
-    else if (y >= 204) paused = !paused;
-    pageSince = millis();
-    drawPage();
+    if (x < tft.width()/4) changePage(-1);
+    else if (x >= 3*tft.width()/4) changePage(1);
+    else { if (y >= 204) paused = !paused; changePage(0); }
   }
   if (!down && pressed) releasedAt = millis();
   pressed = down;
@@ -325,17 +320,15 @@ void loop() {
   } else if (!connected && graphStarted && millis()-graphTick >= REFRESH_MS) {
     rememberCpu();
   }
-  if (connected && !paused && !pressed && millis()-pageSince >= ROTATION_MS) {
-    page = (page+1)%PAGE_COUNT;
-    pageSince = millis();
-    drawPage();
-  }
+  if (connected && !paused && !pressed && millis()-pageSince >= ROTATION_MS)
+    changePage(1);
   if (connected && page < int(PAGE_COUNT-1) && millis()-footerTick >= 1000) {
     footerTick = millis();
     tft.fillRect(8,179,306,19,TFT_BLACK);
-    String note = statusText;
-    if (sampled) note += String("  ") + ((millis()-lastGood)/1000) + "s ago";
-    label(note,10,180,fresh ? TFT_LIGHTGREY : TFT_YELLOW,2);
+    footer();
   }
   yield();
 }
+
+
+
